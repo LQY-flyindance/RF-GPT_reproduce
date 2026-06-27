@@ -25,7 +25,7 @@ A) model_kind="ov"   —— LLaVA-OneVision（HF 原生支持，默认按此族�
 B) model_kind="ov15" —— LLaVA-OneVision-1.5（更强，Qwen2.5-VL 式，需 trust_remote_code + qwen_vl_utils）
      大: lmms-lab/LLaVA-OneVision-1.5-8B-Instruct / 小: ...-4B-Instruct
 
-
+这份脚本未在本机实跑（容器无 GPU/网络/权重）。请在你的 H200 上跑。
 """
 
 import os
@@ -164,11 +164,21 @@ def build_model_and_processor(cfg):
     kind = cfg["model_kind"]
     trust = (kind == "ov15")
 
-    processor = AutoProcessor.from_pretrained(cfg["model_id"], trust_remote_code=trust)
+    # —— 加载 processor（ov15 传 fix_mistral_regex 修分词正则）——
+    proc_kwargs = dict(trust_remote_code=trust)
+    if kind == "ov15":
+        proc_kwargs["fix_mistral_regex"] = True
+    try:
+        processor = AutoProcessor.from_pretrained(cfg["model_id"], **proc_kwargs)
+    except TypeError:
+        proc_kwargs.pop("fix_mistral_regex", None)   # 该 processor 不认这个参数，去掉重试
+        processor = AutoProcessor.from_pretrained(cfg["model_id"], **proc_kwargs)
+
     processor.tokenizer.padding_side = "right"   # 训练右 padding（推理才左 padding）
     if processor.tokenizer.pad_token is None:
         processor.tokenizer.pad_token = processor.tokenizer.eos_token
 
+    # —— image processor 尺寸/像素设置 ——
     if kind == "ov" and cfg.get("resize", 0):
         try:
             r = int(cfg["resize"])
@@ -182,6 +192,7 @@ def build_model_and_processor(cfg):
         except Exception as e:  # noqa
             print(f"[WARN] max_pixels 设置失败（可忽略）：{e}")
 
+    # —— 先拼好 load_kwargs ——
     dtype = torch.bfloat16 if cfg["bf16"] else torch.float16
     load_kwargs = dict(torch_dtype=dtype)   # transformers v5 若报错改 dtype=dtype
     if trust:
@@ -196,6 +207,23 @@ def build_model_and_processor(cfg):
             bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=dtype)
         load_kwargs["device_map"] = {"": int(os.environ.get("LOCAL_RANK", 0))}
 
+    # —— ov15 专属：补 text_config.pad_token_id，再通过 config= 传入 ——
+    # 远程代码建模时直接读 config.text_config.pad_token_id，而该模型 config.json
+    # 没写这个字段 -> AttributeError。先补好再 from_pretrained。
+    if kind == "ov15":
+        from transformers import AutoConfig
+        hf_config = AutoConfig.from_pretrained(cfg["model_id"], trust_remote_code=True)
+        pad_id = processor.tokenizer.pad_token_id
+        if pad_id is None:
+            pad_id = processor.tokenizer.eos_token_id
+        if getattr(hf_config, "pad_token_id", None) is None:
+            hf_config.pad_token_id = pad_id
+        tcfg = getattr(hf_config, "text_config", None)
+        if tcfg is not None and getattr(tcfg, "pad_token_id", None) is None:
+            tcfg.pad_token_id = pad_id
+        load_kwargs["config"] = hf_config
+
+    # —— 装载模型 ——
     if kind == "ov15":
         from transformers import AutoModelForCausalLM
         model = _from_pretrained(AutoModelForCausalLM, cfg["model_id"], load_kwargs)
@@ -377,10 +405,10 @@ def run(cfg):
 if __name__ == "__main__":
     CONFIG = {
         # —— 选模型 ——
-        # "model_kind": "ov15",
-        # "model_id":  "./model/LLaVA-OneVision-1.5-4B-Instruct",
-        "model_kind": "ov",
-        "model_id":  "./model/llava-onevision-qwen2-0.5b-ov-hf",
+        "model_kind": "ov15",
+        "model_id":  "./model/LLaVA-OneVision-1.5-4B-Instruct",
+        # "model_kind": "ov",
+        # "model_id":  "./model/llava-onevision-qwen2-0.5b-ov-hf",
 
         # —— 数据 / 输出 ——（NR + LTE + WiFi 一起训；图像相对各自 image_root 解析）
         "train_sets": [
@@ -388,7 +416,7 @@ if __name__ == "__main__":
             {"jsonl": "dataset_lte/instructions.jsonl",  "image_root": "dataset_lte"},
             {"jsonl": "dataset_wifi/instructions.jsonl", "image_root": "dataset_wifi"},
         ],
-        "output_dir":     "./model/rfgpt_ov_full_0.5b_nr_lte_wifi",
+        "output_dir":     "./model/rfgpt_ov15_lora_4b_nr_lte_wifi",
         "system_prompt":  DEFAULT_SYSTEM_PROMPT,
         "resize":         0,
         "max_pixels":     0,
@@ -406,7 +434,7 @@ if __name__ == "__main__":
         "per_device_eval_batch_size": 1,
 
         # —— 训练模式 ——
-        "train_mode":   "full",     # "lora" / "qlora" / "full"
+        "train_mode":   "lora",     # "lora" / "qlora" / "full"
         "lora_r":       16,
         "lora_alpha":   32,
         "lora_dropout": 0.05,

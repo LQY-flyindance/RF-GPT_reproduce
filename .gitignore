@@ -6,4 +6,6 @@ files/
 model/
 splits/
 vision_transformer-main.zip
+benchmark/
+benchmark2/
 
